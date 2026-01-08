@@ -10,7 +10,7 @@ class Organizer:
     def __init__(self, dry_run: bool = False):
         self.dry_run = dry_run
 
-    def organize_file(self, source_path: str, category: str, destination_root: str):
+    def organize_file(self, source_path: str, category: str, destination_root: str, ocr_text: str = "", embedding: list = None):
         """
         Moves or Copies the file to destination_root/category/filename
         """
@@ -35,10 +35,10 @@ class Organizer:
                 os.makedirs(dest_dir, exist_ok=True)
                 shutil.move(source_path, dest_path)
                 logger.info(f"Moved {source_path} -> {dest_path}")
-                log_operation(source_path, dest_path, category, status="moved")
+                log_operation(source_path, dest_path, category, status="moved", ocr_text=ocr_text, embedding=embedding)
             else:
                 logger.info(f"[DRY RUN] Would move {source_path} -> {dest_path}")
-                log_operation(source_path, dest_path, category, status="dry_run")
+                log_operation(source_path, dest_path, category, status="dry_run", ocr_text=ocr_text, embedding=embedding)
             return True
         except Exception as e:
             logger.error(f"Failed to move file: {e}")

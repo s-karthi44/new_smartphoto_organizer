@@ -7,6 +7,9 @@ import os
 import time
 from transformers import CLIPProcessor, CLIPModel
 
+# ... existing imports ...
+from app.core.doc_classifier import DocumentClassifier
+
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -15,87 +18,130 @@ class SmartAnalyzer:
     def __init__(self):
         self.device = torch.device("cpu") # Force CPU for offline/low-resource compliance
         
-        logger.info("Loading CLIP model (this may take a while on first run)...")
-        # We use the standard OpenAI CLIP model. 
-        # On first run, this will download ~600MB model to cache.
-        self.model_name = "openai/clip-vit-base-patch32"
+        logger.info("Loading High-Performance CLIP model (Large)...")
+        # UPGRADE: Using Large model for better accuracy as requested
+        self.model_name = "openai/clip-vit-large-patch14"
         try:
             self.processor = CLIPProcessor.from_pretrained(self.model_name)
             self.model = CLIPModel.from_pretrained(self.model_name)
         except Exception as e:
             logger.error(f"Failed to load CLIP model: {e}")
-            logger.error("Ensure internet connection is available for first run or models are cached.")
-            # Fallback or re-raise
             raise e
             
         self.ocr_reader = self._load_ocr()
+        self.doc_classifier = DocumentClassifier()
         
-        # Classification prompts
-        self.prompts = ["a photo of a human person", "a photo of scenery or nature", "a document or paper with text", "a digital screenshot"]
-        self.categories = ["Human", "Scenery", "Documents", "Screenshots"]
+        # LEVEL 1: Broad Classification
+        self.l1_prompts = ["a digital screenshot or computer screen", "a real world camera photo"]
+        self.l1_categories = ["Screenshot", "Photo"]
         
-        # Sub-classification prompts for screenshots
-        self.screenshot_prompts = ["a screenshot of a text document", "a screenshot of an application or game or interface"]
-        self.screenshot_categories = ["Documents", "General"]
+        # LEVEL 2A: Screenshot Sub-types
+        self.l2_screen_prompts = ["a text heavy document or pdf", "a gui interface or application or chat"]
+        
+        # LEVEL 2B: Real Photo Sub-types
+        self.l2_photo_prompts = ["a paper document or letter", "a person or selfie", "nature scenery or landscape"]
+        self.l2_photo_categories = ["Documents", "Human", "Scenery"]
 
     def _load_ocr(self):
         logger.info("Loading EasyOCR...")
+        # Reduce memory usage if possible, but 'quantize' option is for detection usually.
+        # We stick to standard CPU.
         return easyocr.Reader(['en'], gpu=False)
 
-    def _get_clip_probs(self, img, text_prompts):
+    def _get_clip_features(self, img, text_prompts):
         inputs = self.processor(text=text_prompts, images=img, return_tensors="pt", padding=True)
         with torch.no_grad():
             outputs = self.model(**inputs)
+        
+        # PROBS from Logits
         logits_per_image = outputs.logits_per_image 
         probs = logits_per_image.softmax(dim=1)
-        return probs.detach().numpy()[0]
+        
+        # EMBEDDING (Normalized)
+        image_embeds = outputs.image_embeds
+        image_embeds = image_embeds / image_embeds.norm(p=2, dim=-1, keepdim=True)
+        
+        return probs.detach().numpy()[0], image_embeds.detach().numpy()[0].tolist()
+
+    def get_text_embedding(self, text):
+        inputs = self.processor(text=[text], return_tensors="pt", padding=True)
+        with torch.no_grad():
+            text_embeds = self.model.get_text_features(**inputs)
+        
+        # Normalize
+        text_embeds = text_embeds / text_embeds.norm(p=2, dim=-1, keepdim=True)
+        return text_embeds.detach().numpy()[0].tolist()
+
+    def _extract_text(self, img):
+        try:
+            # detail=0 returns a list of strings
+            result = self.ocr_reader.readtext(np.array(img), detail=0)
+            return " ".join(result)
+        except Exception as e:
+            logger.warning(f"OCR failed: {e}")
+            return ""
 
     def analyze_image(self, img_path):
+        result = {
+            "category": "Unclassified",
+            "confidence": 0.0,
+            "ocr_text": "",
+            "embedding": None
+        }
+
         try:
             img = Image.open(img_path).convert('RGB')
         except Exception as e:
             logger.error(f"Failed to open {img_path}: {e}")
-            return "Corrupted"
+            result["category"] = "Corrupted"
+            return result
 
-        # 1. Primary Classification
-        probs = self._get_clip_probs(img, self.prompts)
-        top_idx = probs.argmax()
-        category = self.categories[top_idx]
-        conf = probs[top_idx]
+        # --- STEP 1: Screenshot vs Photo ---
+        l1_probs, embedding = self._get_clip_features(img, self.l1_prompts)
+        result["embedding"] = embedding
         
-        logger.info(f"File: {os.path.basename(img_path)} | Classified as: {category} ({conf:.2f})")
+        l1_idx = l1_probs.argmax()
+        base_type = self.l1_categories[l1_idx] # "Screenshot" or "Photo"
+        
+        final_category = base_type
+        ocr_text = ""
 
-        # 2. Refinement
-        if category == "Screenshots":
-            # Sub-classify: Document Screenshot vs General
-            # Combination of CLIP + OCR
+        # --- STEP 2: Drill Down ---
+        if base_type == "Screenshot":
+            # Check: Document Screenshot vs General UI
+            ocr_text = self._extract_text(img)
+            result["ocr_text"] = ocr_text
             
-            # check OCR text density
-            text_len = 0
-            try:
-                # Fast OCR check (detail=0 returns list of strings)
-                result = self.ocr_reader.readtext(np.array(img), detail=0)
-                text_content = " ".join(result)
-                text_len = len(text_content)
-            except Exception as e:
-                logger.warning(f"OCR failed during refinement: {e}")
-            
-            # Check CLIP sub-prompts
-            sub_probs = self._get_clip_probs(img, self.screenshot_prompts)
-            sub_idx = sub_probs.argmax() # 0 = Doc, 1 = General
-            
-            # Logic: If CLIP says document OR (OCR finds a lot of text) -> Document Screenshot
-            is_clip_doc = (sub_idx == 0)
-            is_ocr_doc = (text_len > 100) # Threshold for "document-like" text
+            l2_probs, _ = self._get_clip_features(img, self.l2_screen_prompts)
+            is_clip_doc = (l2_probs.argmax() == 0) # 0 = text document
+            is_ocr_doc = (len(ocr_text) > 50)      # Has significant text
             
             if is_clip_doc or is_ocr_doc:
-                # User wants "separate screenshots like documents and screenshots"
-                # We will put them in Screenshots/Documents
-                return "Screenshots/Documents"
+                # Document Screenshot -> Classify Content
+                doc_type = self.doc_classifier.classify(ocr_text)
+                final_category = f"Screenshots/Documents/{doc_type}"
             else:
-                return "Screenshots/General"
-                
-        return category
+                final_category = "Screenshots/General"
+
+        else: # Real Photo
+            l2_probs, _ = self._get_clip_features(img, self.l2_photo_prompts)
+            l2_idx = l2_probs.argmax()
+            subtype = self.l2_photo_categories[l2_idx] # Documents, Human, Scenery
+            
+            if subtype == "Documents":
+                ocr_text = self._extract_text(img)
+                result["ocr_text"] = ocr_text
+                doc_type = self.doc_classifier.classify(ocr_text)
+                final_category = f"Documents/{doc_type}"
+            else:
+                final_category = subtype
+
+        # Confidence (using L1 for simplicity)
+        result["confidence"] = float(l1_probs[l1_idx])
+        result["category"] = final_category
+        
+        logger.info(f"File: {os.path.basename(img_path)} | Classified as: {final_category}")
+        return result
 
 # Singleton instance
 analyzer = SmartAnalyzer()

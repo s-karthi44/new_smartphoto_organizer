@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.db
+node_modules/
+dist/
+.env
+.DS_Store
+smart_photo_organizer.db

@@ -6,12 +6,13 @@ import logging
 import os
 import subprocess
 import json
+import numpy as np
 from app.core.scanner import scan_directory
 from app.core.analyzer import analyzer
 from app.core.organizer import Organizer
 
 from app.core.organizer import Organizer
-from app.core.database import init_db
+from app.core.database import init_db, get_all_embeddings
 
 # Logging
 logging.basicConfig(level=logging.INFO)
@@ -22,9 +23,6 @@ app = FastAPI(title="Smart Photo Organizer")
 @app.on_event("startup")
 def on_startup():
     init_db()
-
-# Mount static files usually, but we need to ensure directory exists
-# app.mount("/static", StaticFiles(directory="app/static"), name="static")
 
 class OrganizeRequest(BaseModel):
     source_dir: str
@@ -45,11 +43,6 @@ def process_photos(req: OrganizeRequest):
     
     organizer = Organizer(dry_run=req.dry_run)
     
-    # scan first to get total (optional, or just stream)
-    # For progress bar, we might want to count first or just update as we go.
-    # Let's count first for better UX? Or just stream for speed.
-    # We will just stream.
-    
     try:
         status_storage["status"] = "scanning"
         files = []
@@ -62,11 +55,14 @@ def process_photos(req: OrganizeRequest):
         for file_path in files:
             status_storage["current_file"] = os.path.basename(file_path)
             
-            # Analyze
-            category = analyzer.analyze_image(file_path)
+            # Analyze (Returns dict now)
+            result = analyzer.analyze_image(file_path)
+            category = result["category"]
+            ocr_text = result["ocr_text"]
+            embedding = result["embedding"]
             
-            # Organize
-            organizer.organize_file(file_path, category, req.destination_dir)
+            # Organize (Pass extra metadata for logging)
+            organizer.organize_file(file_path, category, req.destination_dir, ocr_text=ocr_text, embedding=embedding)
             
             status_storage["processed_count"] += 1
             
@@ -88,16 +84,65 @@ async def start_organization(req: OrganizeRequest, background_tasks: BackgroundT
 async def get_status():
     return status_storage
 
-@app.get("/")
-async def read_root():
-    # Serve the index.html
-    # In a real app we'd use templates or static mount.
-    # We will assume app/static/index.html exists.
+@app.get("/api/search")
+async def search_photos(q: str):
+    """
+    Semantic search using CLIP embeddings.
+    """
+    if not q:
+        return []
+        
     try:
-        with open("app/static/index.html", "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
-    except FileNotFoundError:
-        return HTMLResponse(content="<h1>Dashboard not found</h1><p>Please build the frontend.</p>")
+        # 1. Get embedding for query text
+        query_embed = analyzer.get_text_embedding(q)
+        
+        # 2. Get all image embeddings from DB
+        images = get_all_embeddings()
+        
+        if not images:
+            return []
+            
+        # 3. Calculate Cosine Similarity
+        results = []
+        query_vec = np.array(query_embed)
+        
+        for img in images:
+            img_vec = np.array(img["embedding"])
+            # Cosine similarity for normalized vectors is just dot product
+            score = float(np.dot(query_vec, img_vec))
+            
+            if score > 0.2: # Threshold
+                results.append({
+                    "path": img["path"],
+                    "category": img["category"],
+                    "score": score,
+                    "ocr_text": img["ocr_text"]
+                })
+        
+        # Sort by score desc
+        results.sort(key=lambda x: x["score"], reverse=True)
+        return results[:50] # Top 50
+        
+    except Exception as e:
+        logger.error(f"Search error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/history")
+async def get_history():
+    from app.core.database import get_recent_logs
+    return get_recent_logs()
+
+@app.get("/api/image")
+async def serve_image(path: str):
+    """
+    Serve a local image file. 
+    WARNING: In production, strictly validate 'path' to prevent directory traversal.
+    For this local tool, we assume 'path' is safe-ish.
+    """
+    if os.path.exists(path) and os.path.isfile(path):
+        from fastapi.responses import FileResponse
+        return FileResponse(path)
+    return HTTPException(status_code=404, detail="Image not found")
 
 @app.post("/api/browse")
 async def browse_folder():
@@ -117,8 +162,6 @@ async def browse_folder():
             root.destroy()
             return path
             
-        # Running in a separate thread to not block the async event loop
-        # although for a local single-user app it's fine.
         path = show_dialog()
         
         return {"path": path if path else ""}
